@@ -6,6 +6,33 @@ mcpo is a dead-simple proxy that takes an MCP server command and makes it access
 
 No custom protocol. No glue code. No hassle.
 
+## Caeleste fork — what's different
+
+This repository is a permanent fork of `open-webui/mcpo` maintained for the Caeleste stack. It adds production-grade capabilities across seven implementation waves, all opt-in via `MCPO_*` environment flags (default off):
+
+- **Wave A** — Pydantic v2 / FastAPI OpenAPI compatibility fix; eliminates the `PydanticUserError` crash on `GET /<server>/openapi.json` with Pydantic ≥2.11.
+- **Wave B** — Structured JSON logging via structlog (`MCPO_STRUCTLOG_ENABLED`) and split liveness/readiness health endpoints at `/healthz` and `/readyz` (`MCPO_SPLIT_HEALTH_ENABLED`).
+- **Wave C** — Environment-variable expansion (`${VAR}` and `${VAR:-default}`) in `config.json` values at load time (`MCPO_CONFIG_ENV_EXPANSION`).
+- **Wave D** — Graceful hot-reload: config file changes are applied without container restart, in-flight requests drain before old routes close (`MCPO_LIVE_RELOAD`, `MCPO_DRAIN_TIMEOUT`).
+- **Wave E** — Pluggable TTL-cached auth providers: env, file (watchdog hot-reload), and HTTP callback (`MCPO_AUTH_PROVIDER`).
+- **Wave F** — Prometheus metrics at `/metrics` with counters, histograms, and gauges for requests, auth failures, OpenAPI errors, reconnects, and active sessions (`MCPO_METRICS_ENABLED`).
+- **Wave G** — External plugin system via `mcpo.plugins` Python entry points; hooks for startup, shutdown, request dispatch, and config reload (`MCPO_PLUGINS_ENABLED`).
+
+Full documentation: [docs/index.md](docs/index.md)
+
+| Topic | Guide |
+|-------|-------|
+| Getting started | [docs/tutorials/getting-started-fork.md](docs/tutorials/getting-started-fork.md) |
+| Structured logging | [docs/how-to/enable-structlog.md](docs/how-to/enable-structlog.md) |
+| Health endpoints | [docs/how-to/split-health-endpoints.md](docs/how-to/split-health-endpoints.md) |
+| Env expansion | [docs/how-to/enable-env-expansion.md](docs/how-to/enable-env-expansion.md) |
+| Graceful reload | [docs/how-to/enable-graceful-reload.md](docs/how-to/enable-graceful-reload.md) |
+| Auth providers | [docs/how-to/configure-auth-providers.md](docs/how-to/configure-auth-providers.md) |
+| Prometheus metrics | [docs/how-to/enable-prometheus-metrics.md](docs/how-to/enable-prometheus-metrics.md) |
+| Writing a plugin | [docs/how-to/write-a-plugin.md](docs/how-to/write-a-plugin.md) |
+| Caeleste integration | [docs/how-to/integrate-with-caeleste.md](docs/how-to/integrate-with-caeleste.md) |
+| All env variables | [docs/reference/env-variables.md](docs/reference/env-variables.md) |
+
 ## 🤔 Why Use mcpo Instead of Native MCP?
 
 MCP servers usually speak over raw stdio, which is:

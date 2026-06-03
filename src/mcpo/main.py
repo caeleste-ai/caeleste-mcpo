@@ -28,6 +28,18 @@ from mcpo.utils.main import (
 from mcpo.utils.config_watcher import ConfigWatcher
 from mcpo.utils.headers import validate_client_header_forwarding_config
 from mcpo.utils.oauth import create_oauth_provider
+from mcpo.observability.health import create_health_router
+from mcpo.observability.logging import configure_logging
+from mcpo.observability.metrics import (
+    record_openapi_failure,
+    record_reconnect,
+    record_session_active,
+    register_server,
+    register_tool,
+    setup_metrics,
+)
+from mcpo.reload_state import RouteState, attach_route_entry, get_or_create_route_entry
+from mcpo.plugins.loader import get_plugins
 
 
 logger = logging.getLogger(__name__)
@@ -69,6 +81,7 @@ class MCPConnectionManager:
         headers: Optional[Dict[str, str]],
         connection_timeout: Optional[int],
         auth_provider: Optional[Any] = None,
+        server_name: Optional[str] = None,
     ):
         self.server_type = normalize_server_type(server_type)
         self.command = command
@@ -77,6 +90,7 @@ class MCPConnectionManager:
         self.headers = headers
         self.connection_timeout = connection_timeout
         self.auth_provider = auth_provider
+        self.server_name = server_name
 
         self._session: Optional[ClientSession] = None
         self._client_context = None
@@ -114,6 +128,8 @@ class MCPConnectionManager:
         async with self._lock:
             await self._close_session_locked()
             await self._open_session_locked()
+        if self.server_name:
+            record_reconnect(self.server_name)
         # Run initialize outside of the lock to avoid deadlocks on nested calls
         return await self.ensure_initialized()
 
@@ -225,6 +241,11 @@ def load_config(config_path: str) -> Dict[str, Any]:
         with open(config_path, "r") as f:
             config_data = json.load(f)
 
+        if os.getenv("MCPO_CONFIG_ENV_EXPANSION", "false").lower() == "true":
+            from mcpo.config.expander import expand_config_env
+
+            config_data = expand_config_env(config_data)
+
         mcp_servers = config_data.get("mcpServers", {})
         if not mcp_servers:
             logger.error(f"No 'mcpServers' found in config file: {config_path}")
@@ -309,6 +330,7 @@ def create_sub_app(
 
     sub_app.state.api_dependency = api_dependency
     sub_app.state.connection_timeout = connection_timeout
+    sub_app.state.config_server_name = server_name
 
     # Store list of tools to be disabled, if present (accept both key styles)
     disabled_tools = server_cfg.get("disabledTools")
@@ -345,6 +367,7 @@ def mount_config_servers(
 
     logger.info("Configuring MCP Servers:")
     for server_name, server_cfg in mcp_servers.items():
+        register_server(server_name, normalize_server_type(server_cfg.get("type", "stdio")))
         sub_app = create_sub_app(
             server_name,
             server_cfg,
@@ -355,139 +378,57 @@ def mount_config_servers(
             connection_timeout,
             lifespan,
         )
+        attach_route_entry(sub_app, get_or_create_route_entry(main_app, server_name))
         main_app.mount(f"{path_prefix}{server_name}", sub_app)
 
 
 def unmount_servers(main_app: FastAPI, path_prefix: str, server_names: list):
     """Unmount specific MCP servers."""
+    mount_paths = {f"{path_prefix}{server_name}" for server_name in server_names}
+    main_app.router.routes = [
+        route
+        for route in main_app.router.routes
+        if not (hasattr(route, "path") and route.path in mount_paths)
+    ]
+    main_app.openapi_schema = None
+
+    route_registry = getattr(main_app.state, "route_registry", {})
+    for server_name in server_names:
+        if server_name in route_registry:
+            route_registry[server_name].state = RouteState.CLOSED
+
     active_lifespans = getattr(main_app.state, "active_lifespans", {})
 
     for server_name in server_names:
-        mount_path = f"{path_prefix}{server_name}"
-
         # Clean up lifespan context if it exists
         if server_name in active_lifespans:
-            lifespan_context = active_lifespans[server_name]
+            lifespan_context = active_lifespans.pop(server_name)
             try:
                 # Schedule cleanup of the lifespan context
                 asyncio.create_task(lifespan_context.__aexit__(None, None, None))
             except Exception as e:
                 logger.warning(f"Error cleaning up lifespan for {server_name}: {e}")
-            finally:
-                del active_lifespans[server_name]
 
 
 async def reload_config_handler(main_app: FastAPI, new_config_data: Dict[str, Any]):
     """Handle config reload by comparing and updating mounted servers."""
-    old_config_data = getattr(main_app.state, "config_data", {})
-    backup_routes = list(main_app.router.routes)  # Backup current routes for rollback
+    from mcpo.config.reload import graceful_reload
 
-    try:
-        old_servers = set(old_config_data.get("mcpServers", {}).keys())
-        new_servers = set(new_config_data.get("mcpServers", {}).keys())
-
-        # Find servers to add, remove, and potentially update
-        servers_to_add = new_servers - old_servers
-        servers_to_remove = old_servers - new_servers
-        servers_to_check = old_servers & new_servers
-
-        # Get app configuration from state
-        cors_allow_origins = getattr(main_app.state, "cors_allow_origins", ["*"])
-        api_key = getattr(main_app.state, "api_key", None)
-        strict_auth = getattr(main_app.state, "strict_auth", False)
-        api_dependency = getattr(main_app.state, "api_dependency", None)
-        connection_timeout = getattr(main_app.state, "connection_timeout", None)
-        lifespan = getattr(main_app.state, "lifespan", None)
-        path_prefix = getattr(main_app.state, "path_prefix", "/")
-
-        # Remove servers that are no longer in config
-        if servers_to_remove:
-            logger.info(f"Removing servers: {list(servers_to_remove)}")
-            unmount_servers(main_app, path_prefix, list(servers_to_remove))
-
-        # Check for configuration changes in existing servers
-        servers_to_update = []
-        for server_name in servers_to_check:
-            old_cfg = old_config_data["mcpServers"][server_name]
-            new_cfg = new_config_data["mcpServers"][server_name]
-            if old_cfg != new_cfg:
-                servers_to_update.append(server_name)
-
-        # Remove and re-add updated servers
-        if servers_to_update:
-            logger.info(f"Updating servers: {servers_to_update}")
-            unmount_servers(main_app, path_prefix, servers_to_update)
-            servers_to_add.update(servers_to_update)
-
-        # Add new servers and updated servers
-        if servers_to_add:
-            logger.info(f"Adding servers: {list(servers_to_add)}")
-
-            # Store lifespan contexts for cleanup
-            if not hasattr(main_app.state, "active_lifespans"):
-                main_app.state.active_lifespans = {}
-
-            for server_name in servers_to_add:
-                server_cfg = new_config_data["mcpServers"][server_name]
-                try:
-                    sub_app = create_sub_app(
-                        server_name,
-                        server_cfg,
-                        cors_allow_origins,
-                        api_key,
-                        strict_auth,
-                        api_dependency,
-                        connection_timeout,
-                        lifespan,
-                    )
-                    main_app.mount(f"{path_prefix}{server_name}", sub_app)
-
-                    # Start the lifespan for the new sub-app when available
-                    lifespan_context = None
-                    lifespan_factory = getattr(sub_app.router, "lifespan_context", None)
-                    if lifespan_factory:
-                        lifespan_context = lifespan_factory(sub_app)
-                    if lifespan_context and hasattr(lifespan_context, "__aenter__"):
-                        await lifespan_context.__aenter__()
-                        # Store the context manager for cleanup later
-                        main_app.state.active_lifespans[server_name] = lifespan_context
-                    else:
-                        logger.debug(
-                            "Skipping lifespan startup for server '%s' (no async context manager)",
-                            server_name,
-                        )
-
-                    # Check if connection was successful
-                    is_connected = getattr(sub_app.state, "is_connected", False)
-                    if is_connected:
-                        logger.info(
-                            f"Successfully connected to new server: '{server_name}'"
-                        )
-                    else:
-                        logger.warning(
-                            f"Failed to connect to new server: '{server_name}'"
-                        )
-
-                except asyncio.CancelledError as e:
-                    logger.error(f"Failed to create server '{server_name}' (cancelled): {e}")
-                    # Rollback on failure
-                    main_app.router.routes = backup_routes
-                    raise
-                except Exception as e:
-                    logger.error(f"Failed to create server '{server_name}': {e}")
-                    # Rollback on failure
-                    main_app.router.routes = backup_routes
-                    raise
-
-        # Update stored config data only after successful reload
-        main_app.state.config_data = new_config_data
-        logger.info("Config reload completed successfully")
-
-    except Exception as e:
-        logger.error(f"Error during config reload, keeping previous configuration: {e}")
-        # Ensure we're back to the original state
-        main_app.router.routes = backup_routes
-        raise
+    drain_timeout = float(os.getenv("MCPO_DRAIN_TIMEOUT", "30"))
+    await graceful_reload(
+        main_app,
+        new_config_data,
+        drain_timeout,
+        getattr(main_app.state, "cors_allow_origins", ["*"]),
+        getattr(main_app.state, "api_key", None),
+        getattr(main_app.state, "strict_auth", False),
+        getattr(main_app.state, "api_dependency", None),
+        getattr(main_app.state, "connection_timeout", None),
+        getattr(main_app.state, "lifespan", None),
+        getattr(main_app.state, "path_prefix", "/"),
+        create_sub_app,
+        unmount_servers,
+    )
 
 
 async def create_dynamic_endpoints(app: FastAPI, api_dependency=None):
@@ -562,13 +503,20 @@ async def create_dynamic_endpoints(app: FastAPI, api_dependency=None):
             client_header_forwarding_config,
         )
 
-        app.post(
-            f"/{endpoint_name}",
-            summary=endpoint_name.replace("_", " ").title(),
-            description=endpoint_description,
-            response_model_exclude_none=True,
-            dependencies=[Depends(api_dependency)] if api_dependency else [],
-        )(tool_handler)
+        server_name = getattr(app.state, "config_server_name", app.title)
+        transport = normalize_server_type(getattr(app.state, "server_type", "stdio"))
+        register_tool(endpoint_name, server_name, transport)
+        try:
+            app.post(
+                f"/{endpoint_name}",
+                summary=endpoint_name.replace("_", " ").title(),
+                description=endpoint_description,
+                response_model_exclude_none=True,
+                dependencies=[Depends(api_dependency)] if api_dependency else [],
+            )(tool_handler)
+        except Exception:
+            record_openapi_failure(server_name)
+            raise
 
 
 @asynccontextmanager
@@ -670,7 +618,22 @@ async def lifespan(app: FastAPI):
             if not successful_servers:
                 logger.error("No MCP servers could be reached.")
 
-            yield
+            for _plugin in get_plugins():
+                try:
+                    await _plugin.on_startup()
+                except Exception:
+                    logger.exception("Plugin on_startup failed: %s", type(_plugin).__name__)
+
+            try:
+                yield
+            finally:
+                for _plugin in get_plugins():
+                    try:
+                        await _plugin.on_shutdown()
+                    except Exception:
+                        logger.exception(
+                            "Plugin on_shutdown failed: %s", type(_plugin).__name__
+                        )
             # The AsyncExitStack will handle the graceful shutdown of all servers
             # when the 'with' block is exited.
     else:
@@ -711,6 +674,7 @@ async def lifespan(app: FastAPI):
                 headers=headers,
                 connection_timeout=connection_timeout,
                 auth_provider=auth_provider,
+                server_name=getattr(app.state, "config_server_name", app.title),
             )
             app.state.session_manager = session_manager
 
@@ -718,7 +682,11 @@ async def lifespan(app: FastAPI):
             app.state.session = session
             await create_dynamic_endpoints(app, api_dependency=api_dependency)
             app.state.is_connected = True
-            yield
+            record_session_active(getattr(app.state, "config_server_name", app.title), 1)
+            try:
+                yield
+            finally:
+                record_session_active(getattr(app.state, "config_server_name", app.title), -1)
         except Exception as e:
             # Log the full exception with traceback for debugging
             logger.error(
@@ -778,9 +746,7 @@ async def run(
         logger.warning(f"Invalid LOG_LEVEL '{log_level}', defaulting to INFO")
         numeric_level = logging.INFO
 
-    logging.basicConfig(
-        level=numeric_level, format="%(asctime)s - %(levelname)s - %(message)s"
-    )
+    configure_logging(numeric_level)
 
     # Suppress HTTP request logs
     class HTTPRequestFilter(logging.Filter):
@@ -823,6 +789,9 @@ async def run(
     # Pass shutdown handler to app state
     main_app.state.shutdown_handler = shutdown_handler
     main_app.state.path_prefix = path_prefix
+    main_app.state.config_server_name = "default"
+
+    setup_metrics(main_app)
 
     main_app.add_middleware(
         CORSMiddleware,
@@ -835,6 +804,9 @@ async def run(
     # Add middleware to protect also documentation and spec
     if api_key and strict_auth:
         main_app.add_middleware(APIKeyMiddleware, api_key=api_key)
+
+    if os.getenv("MCPO_SPLIT_HEALTH_ENABLED", "false").lower() == "true":
+        main_app.include_router(create_health_router(main_app.state))
 
     headers = kwargs.get("headers")
     if headers and isinstance(headers, str):

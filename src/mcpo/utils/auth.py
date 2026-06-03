@@ -4,6 +4,10 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 import base64
 
+from mcpo.auth.factory import create_auth_provider
+from mcpo.auth.providers.base import ClientInfo
+from mcpo.observability.metrics import record_auth_failure
+
 from passlib.context import CryptContext
 from datetime import UTC, datetime, timedelta
 
@@ -16,18 +20,33 @@ ALGORITHM = "HS256"
 bearer_security = HTTPBearer(auto_error=False)
 
 
+def _provider_type() -> str:
+    import os
+
+    return os.getenv("MCPO_AUTH_PROVIDER", "legacy").lower()
+
+
 def get_verify_api_key(api_key: str):
+    provider = create_auth_provider(api_key)
+
     async def verify_api_key(
         authorization: HTTPAuthorizationCredentials = Depends(bearer_security),
     ):
         if not authorization or not authorization.credentials:
+            record_auth_failure(_provider_type(), "missing_token")
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Missing or invalid Authorization header",
                 headers={"WWW-Authenticate": "Bearer"},
             )
         token = authorization.credentials
-        if token != api_key:
+        try:
+            result = await provider.authenticate(token, ClientInfo())
+        except Exception:
+            record_auth_failure(_provider_type(), "callback_error")
+            raise
+        if not result.authenticated:
+            record_auth_failure(_provider_type(), "invalid_token")
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Invalid API key",
@@ -44,6 +63,7 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
     def __init__(self, app, api_key: str):
         super().__init__(app)
         self.api_key = api_key
+        self._provider = create_auth_provider(api_key)
 
     async def dispatch(self, request: Request, call_next):
         # Skip authentication for OPTIONS requests
@@ -57,6 +77,7 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
         try:
             # Use the same function that the dependency uses
             if not authorization:
+                record_auth_failure(_provider_type(), "missing_token")
                 return JSONResponse(
                     status_code=401,
                     content={"detail": "Missing or invalid Authorization header"},
@@ -66,7 +87,15 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
             # Handle Bearer token auth
             if authorization.startswith("Bearer "):
                 token = authorization[7:]  # Remove "Bearer " prefix
-                if token != self.api_key:
+                try:
+                    result = await self._provider.authenticate(
+                        token, self._client_info(request)
+                    )
+                except Exception:
+                    record_auth_failure(_provider_type(), "callback_error")
+                    raise
+                if not result.authenticated:
+                    record_auth_failure(_provider_type(), "invalid_token")
                     return JSONResponse(
                         status_code=403, content={"detail": "Invalid API key"}
                     )
@@ -79,17 +108,27 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
                     # Basic auth format is username:password
                     username, password = decoded.split(":", 1)
                     # Any username is allowed, but password must match api_key
-                    if password != self.api_key:
+                    try:
+                        result = await self._provider.authenticate(
+                            password, self._client_info(request)
+                        )
+                    except Exception:
+                        record_auth_failure(_provider_type(), "callback_error")
+                        raise
+                    if not result.authenticated:
+                        record_auth_failure(_provider_type(), "invalid_token")
                         return JSONResponse(
                             status_code=403, content={"detail": "Invalid credentials"}
                         )
                 except Exception:
+                    record_auth_failure(_provider_type(), "missing_token")
                     return JSONResponse(
                         status_code=401,
                         content={"detail": "Invalid Basic Authentication format"},
                         headers={"WWW-Authenticate": "Bearer, Basic"},
                     )
             else:
+                record_auth_failure(_provider_type(), "missing_token")
                 return JSONResponse(
                     status_code=401,
                     content={"detail": "Unsupported authorization method"},
@@ -99,6 +138,15 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
         except Exception as e:
             return JSONResponse(status_code=500, content={"detail": str(e)})
+
+    @staticmethod
+    def _client_info(request: Request) -> ClientInfo:
+        return ClientInfo(
+            ip=request.client.host if request.client else None,
+            user_agent=request.headers.get("user-agent"),
+            method=request.method,
+            path=request.url.path,
+        )
 
 
 # def create_token(data: dict, expires_delta: Union[timedelta, None] = None) -> str:
