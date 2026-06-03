@@ -1,5 +1,6 @@
 import logging
 import json
+import time
 import traceback
 from typing import Any, Dict, ForwardRef, List, Optional, Type, Union
 
@@ -18,10 +19,12 @@ from mcp.types import (
 
 from mcp.shared.exceptions import McpError
 
-from pydantic import Field, create_model
+from pydantic import Field, TypeAdapter, create_model
 from pydantic.fields import FieldInfo
 
 from mcpo.utils.headers import process_headers_for_server
+from mcpo.observability.metrics import record_request
+from mcpo.plugins.loader import get_plugins
 
 MCP_ERROR_TO_HTTP_STATUS = {
     PARSE_ERROR: 400,
@@ -32,6 +35,12 @@ MCP_ERROR_TO_HTTP_STATUS = {
 }
 
 logger = logging.getLogger(__name__)
+
+
+def _metric_labels_from_request(request: Request, endpoint_name: str) -> tuple[str, str, str]:
+    server_name = getattr(request.app.state, "config_server_name", request.app.title)
+    transport = normalize_server_type(getattr(request.app.state, "server_type", "stdio"))
+    return endpoint_name, server_name, transport
 
 
 def normalize_server_type(server_type: str) -> str:
@@ -328,11 +337,21 @@ def get_tool_handler(
             if response_model_fields
             else Any
         )
+        TypeAdapter(ResponseModel).rebuild(force=True, _parent_namespace_depth=0)
 
-        async def tool(
-            form_data: FormModel, request: Request
-        ) -> Union[ResponseModel, Any]:
+        async def tool(form_data, request: Request):
             args = form_data.model_dump(exclude_none=True, by_alias=True)
+
+            _server_name = getattr(
+                request.app.state, "config_server_name", request.app.title
+            )
+            for _plugin in get_plugins():
+                try:
+                    args = await _plugin.on_request(_server_name, endpoint_name, args)
+                except Exception:
+                    logger.exception(
+                        "Plugin on_request failed for '%s'", endpoint_name
+                    )
 
             forwarded_headers = {}
             if (
@@ -348,6 +367,10 @@ def get_tool_handler(
                 meta["headers"] = forwarded_headers
 
             logger.info(f"Calling endpoint: {endpoint_name}, with args: {args}")
+            started_at = time.monotonic()
+            metric_tool, metric_server, metric_transport = _metric_labels_from_request(
+                request, endpoint_name
+            )
             try:
                 result = await call_tool_with_reconnect(request, args)
 
@@ -367,9 +390,32 @@ def get_tool_handler(
                 final_response = (
                     response_data[0] if len(response_data) == 1 else response_data
                 )
+                record_request(
+                    tool=metric_tool,
+                    server=metric_server,
+                    status="success",
+                    transport=metric_transport,
+                    duration=time.monotonic() - started_at,
+                )
                 return final_response
 
+            except HTTPException:
+                record_request(
+                    tool=metric_tool,
+                    server=metric_server,
+                    status="error",
+                    transport=metric_transport,
+                    duration=time.monotonic() - started_at,
+                )
+                raise
             except McpError as e:
+                record_request(
+                    tool=metric_tool,
+                    server=metric_server,
+                    status="error",
+                    transport=metric_transport,
+                    duration=time.monotonic() - started_at,
+                )
                 logger.info(
                     f"MCP Error calling {endpoint_name}: {traceback.format_exc()}"
                 )
@@ -383,6 +429,13 @@ def get_tool_handler(
                     ),
                 )
             except Exception as e:
+                record_request(
+                    tool=metric_tool,
+                    server=metric_server,
+                    status="error",
+                    transport=metric_transport,
+                    duration=time.monotonic() - started_at,
+                )
                 logger.info(
                     f"Unexpected error calling {endpoint_name}: {traceback.format_exc()}"
                 )
@@ -391,6 +444,8 @@ def get_tool_handler(
                     detail={"message": "Unexpected error", "error": str(e)},
                 )
 
+        tool.__annotations__["form_data"] = FormModel
+        tool.__annotations__["return"] = ResponseModel
         return tool
 
     async def tool(request: Request):
@@ -407,9 +462,25 @@ def get_tool_handler(
         if forwarded_headers:
             meta["headers"] = forwarded_headers
 
+        _server_name = getattr(
+            request.app.state, "config_server_name", request.app.title
+        )
+        _args: dict = {}
+        for _plugin in get_plugins():
+            try:
+                _args = await _plugin.on_request(_server_name, endpoint_name, _args)
+            except Exception:
+                logger.exception(
+                    "Plugin on_request failed for '%s'", endpoint_name
+                )
+
         logger.info(f"Calling endpoint: {endpoint_name}, with no args")
+        started_at = time.monotonic()
+        metric_tool, metric_server, metric_transport = _metric_labels_from_request(
+            request, endpoint_name
+        )
         try:
-            result = await call_tool_with_reconnect(request, {})
+            result = await call_tool_with_reconnect(request, _args)
 
             if result.isError:
                 error_message = "Unknown tool execution error"
@@ -422,9 +493,32 @@ def get_tool_handler(
             final_response = (
                 response_data[0] if len(response_data) == 1 else response_data
             )
+            record_request(
+                tool=metric_tool,
+                server=metric_server,
+                status="success",
+                transport=metric_transport,
+                duration=time.monotonic() - started_at,
+            )
             return final_response
 
+        except HTTPException:
+            record_request(
+                tool=metric_tool,
+                server=metric_server,
+                status="error",
+                transport=metric_transport,
+                duration=time.monotonic() - started_at,
+            )
+            raise
         except McpError as e:
+            record_request(
+                tool=metric_tool,
+                server=metric_server,
+                status="error",
+                transport=metric_transport,
+                duration=time.monotonic() - started_at,
+            )
             logger.info(
                 f"MCP Error calling {endpoint_name}: {traceback.format_exc()}"
             )
@@ -438,6 +532,13 @@ def get_tool_handler(
                 ),
             )
         except Exception as e:
+            record_request(
+                tool=metric_tool,
+                server=metric_server,
+                status="error",
+                transport=metric_transport,
+                duration=time.monotonic() - started_at,
+            )
             logger.info(
                 f"Unexpected error calling {endpoint_name}: {traceback.format_exc()}"
             )

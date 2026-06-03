@@ -1,9 +1,10 @@
 import asyncio
 import json
 import logging
+import os
 import time
 from pathlib import Path
-from typing import Callable, Optional, Dict, Any
+from typing import Awaitable, Callable, Optional, Dict, Any
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler, FileModifiedEvent, FileMovedEvent, FileCreatedEvent
 import threading
@@ -15,7 +16,7 @@ logger = logging.getLogger(__name__)
 class ConfigChangeHandler(FileSystemEventHandler):
     """Handler for config file changes."""
 
-    def __init__(self, origin_config_path: Path, reload_callback: Callable[[Dict[str, Any]], None], loop: asyncio.AbstractEventLoop):
+    def __init__(self, origin_config_path: Path, reload_callback: Callable[[Dict[str, Any]], Awaitable[None]], loop: asyncio.AbstractEventLoop):
         self.origin_config_path = origin_config_path
         self.config_path = origin_config_path.resolve()  # Resolve to absolute path
         self.is_symlink = origin_config_path.is_symlink()
@@ -103,11 +104,17 @@ class ConfigChangeHandler(FileSystemEventHandler):
         try:
             await asyncio.sleep(self._debounce_delay)  # Additional debounce
 
+            if os.getenv("MCPO_LIVE_RELOAD", "false").lower() != "true":
+                logger.warning(
+                    "Config change detected but MCPO_LIVE_RELOAD is not true; skipping reload"
+                )
+                return
+
             logger.debug(f"Processing config file change: {self.config_path}")
 
-            # Read and validate the new config
-            with open(self.config_path, 'r') as f:
-                new_config = json.load(f)
+            from mcpo.main import load_config
+
+            new_config = load_config(str(self.config_path))
 
             # Call the reload callback
             await self.reload_callback(new_config)
@@ -123,7 +130,7 @@ class ConfigChangeHandler(FileSystemEventHandler):
 class ConfigWatcher:
     """Watches a config file for changes and triggers reloads."""
 
-    def __init__(self, config_path: str, reload_callback: Callable[[Dict[str, Any]], None]):
+    def __init__(self, config_path: str, reload_callback: Callable[[Dict[str, Any]], Awaitable[None]]):
         self.origin_config_path = Path(config_path)
         self.config_path = self.origin_config_path.resolve()
         self.reload_callback = reload_callback
