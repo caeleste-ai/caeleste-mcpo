@@ -721,6 +721,7 @@ async def run(
     if api_keys_file:
         os.environ["MCPO_AUTH_PROVIDER"] = "file"
         os.environ["MCPO_AUTH_FILE"] = api_keys_file
+        os.environ["MCPO_AUTH_FILE_FORMAT"] = "json"
     auth_enabled = bool(api_key or api_keys_file)
     api_dependency = get_verify_api_key(api_key or "") if auth_enabled else None
     connection_timeout = kwargs.get("connection_timeout", None)
