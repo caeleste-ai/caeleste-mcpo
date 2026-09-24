@@ -8,7 +8,7 @@ Replace the static API key comparison with a TTL-cached pluggable auth provider.
 
 Use auth providers when you need to:
 
-- Rotate API keys without restarting mcpo (`file` provider with watchdog).
+- Rotate API keys without restarting mcpo (`file` provider checks the file on each request).
 - Validate tokens against an external service (`http_callback` provider).
 - Use the existing `API_KEY` env variable with caching (`env` provider).
 
@@ -22,7 +22,7 @@ The `legacy` default performs a plain string comparison on every request and has
 |----------|---------------------------|---------|
 | Legacy (default) | `legacy` | Static API key, no caching, backward compatible. |
 | Env | `env` | API key from env with TTL cache; same key, fewer comparisons. |
-| File | `file` | Key(s) in a JSON or env file; hot-reloads on file change via watchdog. |
+| File | `file` | Key(s) in a JSON or env file; checks for file changes on each request. |
 | HTTP callback | `http_callback` | Token validated by an external HTTP service; result cached by TTL. |
 
 ---
@@ -89,7 +89,7 @@ docker run --rm -p 8000:8000 \
 
 ### 3. Rotate a key without restart
 
-Edit the key file on the host. The watchdog detects the change and reloads the key set automatically. The token cache is cleared on reload, so new tokens take effect within one TTL cycle.
+Replace the key file atomically on the host. The next authentication request reloads the key set and clears the token cache; no restart or TTL wait is needed.
 
 ---
 

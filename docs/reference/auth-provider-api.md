@@ -43,6 +43,7 @@ class AuthResult:
     authenticated: bool
     principal: Optional[str] = None
     ttl_seconds: Optional[int] = None
+    scopes: Optional[frozenset[str]] = None
 ```
 
 Returned by every `authenticate()` call.
@@ -50,6 +51,7 @@ Returned by every `authenticate()` call.
 - `authenticated`: whether the token is valid.
 - `principal`: optional identity string (e.g. username). May be `None` for providers that do not return one.
 - `ttl_seconds`: optional TTL hint from the provider. When present, overrides the default `MCPO_AUTH_TTL_SECONDS` for caching this result.
+- `scopes`: optional gateway scope set for a matched key record. `None` preserves legacy unrestricted access.
 
 ### `AuthProvider`
 
@@ -107,7 +109,7 @@ class FileAuthProvider(AuthProvider):
 ```
 
 - `fmt` must be `"json"` or `"env"`.
-- `reload()` reads the key file, rebuilds `_key_hashes`, and clears the cache. Called automatically by the watchdog handler.
+- `reload()` reads the key file, rebuilds `_key_hashes`, and clears the cache. File changes are detected on every authentication request (including atomic replacements).
 - `start_watching()` / `stop_watching()` manage the `watchdog.observers.Observer`. The provider also implements `__enter__` / `__exit__` for use as a context manager.
 - JSON format expects: a list of strings, or `{"keys": [...]}`, or `{"api_keys": [...]}`.
 - Env format: lines of `API_KEY=<value>`; other lines and comments are ignored.
