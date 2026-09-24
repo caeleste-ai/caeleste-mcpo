@@ -26,6 +26,10 @@ def main(
         Optional[str],
         typer.Option("--api-key", "-k", help="API key for authentication"),
     ] = None,
+    api_keys_file: Annotated[
+        Optional[str],
+        typer.Option("--api-keys-file", help="JSON file of hashed, scoped API keys"),
+    ] = None,
     strict_auth: Annotated[
         Optional[bool],
         typer.Option(
@@ -138,6 +142,7 @@ def main(
             host,
             port,
             api_key=api_key,
+            api_keys_file=api_keys_file,
             strict_auth=strict_auth,
             cors_allow_origins=cors_allow_origins,
             server_type=server_type,

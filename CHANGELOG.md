@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.21.1] - 2026-09-24
+
+### Added
+- Scoped, expiring SHA-256 API key records in `--api-keys-file`, with per-request live reload, per-key ID attribution in logs, and fail-closed validation.
+- MCP `readOnlyHint`-based access control for `mcpo.read`, `mcpo.write`, and `mcpo.admin` keys; unannotated tools require write access.
+
+### Fixed
+- Enable file authentication without a placeholder `--api-key`, while preserving the existing single-key and unauthenticated modes.
+
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),

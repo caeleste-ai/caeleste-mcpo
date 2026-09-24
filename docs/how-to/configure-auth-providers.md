@@ -41,6 +41,24 @@ Tokens are validated against `api_key` and cached by SHA-256 hash for `MCPO_AUTH
 
 ## Steps — file provider
 
+For scoped keys, pass `--api-keys-file /run/secrets/mcpo-keys.json` instead of
+`--api-key` (the two flags are mutually exclusive). The JSON file contains
+`{"keys": [{"id": "consumer-1", "key_hash": "<64 lowercase hex SHA-256 of a high-entropy plaintext key>", "scopes": ["mcpo.read"], "expires_at": "2026-12-31T00:00:00Z"}]}`.
+`expires_at` may be `null`, but a timestamp must include a timezone. Do not
+mix record and legacy plaintext string entries. A missing or malformed file
+fails closed. Keep the file private (for example mode `0600`) and replace it
+atomically on rotation; each request checks for changes, so revocation and
+expiry take effect without restarting or waiting for a cache TTL.
+
+`mcpo.read` allows only MCP tools explicitly annotated
+`readOnlyHint: true`. Unannotated tools require `mcpo.write` or `mcpo.admin`;
+both also allow read-only tools. `--strict-auth` additionally protects docs
+and other endpoints. Successful use logs `auth_key_used key_id=<id> method=<method>
+path=<path>` for downstream attribution, never the plaintext token. Consumers
+must ingest these logs to populate their own last-used timestamps. Legacy
+`--api-key` and plaintext file formats retain their existing unrestricted
+tool access; no auth input still leaves the gateway open.
+
 ### 1. Create the key file
 
 JSON format (recommended):

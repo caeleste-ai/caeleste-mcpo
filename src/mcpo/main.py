@@ -19,7 +19,7 @@ from mcp.client.sse import sse_client
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamablehttp_client
 
-from mcpo.utils.auth import APIKeyMiddleware, get_verify_api_key
+from mcpo.utils.auth import APIKeyMiddleware, get_verify_api_key, require_tool_scope
 from mcpo.utils.main import (
     get_model_fields,
     get_tool_handler,
@@ -507,12 +507,14 @@ async def create_dynamic_endpoints(app: FastAPI, api_dependency=None):
         transport = normalize_server_type(getattr(app.state, "server_type", "stdio"))
         register_tool(endpoint_name, server_name, transport)
         try:
+            annotations = getattr(tool, "annotations", None)
+            read_only = annotations is not None and annotations.readOnlyHint is True
             app.post(
                 f"/{endpoint_name}",
                 summary=endpoint_name.replace("_", " ").title(),
                 description=endpoint_description,
                 response_model_exclude_none=True,
-                dependencies=[Depends(api_dependency)] if api_dependency else [],
+                dependencies=[Depends(require_tool_scope(api_dependency, read_only))] if api_dependency else [],
             )(tool_handler)
         except Exception:
             record_openapi_failure(server_name)
@@ -713,7 +715,14 @@ async def run(
 ):
     hot_reload = kwargs.get("hot_reload", False)
     # Server API Key
-    api_dependency = get_verify_api_key(api_key) if api_key else None
+    api_keys_file = kwargs.get("api_keys_file")
+    if api_keys_file and api_key:
+        raise ValueError("--api-key and --api-keys-file cannot be combined")
+    if api_keys_file:
+        os.environ["MCPO_AUTH_PROVIDER"] = "file"
+        os.environ["MCPO_AUTH_FILE"] = api_keys_file
+    auth_enabled = bool(api_key or api_keys_file)
+    api_dependency = get_verify_api_key(api_key or "") if auth_enabled else None
     connection_timeout = kwargs.get("connection_timeout", None)
     strict_auth = kwargs.get("strict_auth", False)
 
@@ -764,7 +773,7 @@ async def run(
     logger.info(f"  Description: {description}")
     logger.info(f"  Hostname: {socket.gethostname()}")
     logger.info(f"  Port: {port}")
-    logger.info(f"  API Key: {'Provided' if api_key else 'Not Provided'}")
+    logger.info(f"  API Key: {'Provided' if auth_enabled else 'Not Provided'}")
     logger.info(f"  CORS Allowed Origins: {cors_allow_origins}")
     if ssl_certfile:
         logger.info(f"  SSL Certificate File: {ssl_certfile}")
@@ -802,7 +811,7 @@ async def run(
     )
 
     # Add middleware to protect also documentation and spec
-    if api_key and strict_auth:
+    if auth_enabled and strict_auth:
         main_app.add_middleware(APIKeyMiddleware, api_key=api_key)
 
     if os.getenv("MCPO_SPLIT_HEALTH_ENABLED", "false").lower() == "true":

@@ -3,9 +3,10 @@ from fastapi import Depends, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 import base64
+import logging
 
 from mcpo.auth.factory import create_auth_provider
-from mcpo.auth.providers.base import ClientInfo
+from mcpo.auth.providers.base import AuthResult, ClientInfo
 from mcpo.observability.metrics import record_auth_failure
 
 from passlib.context import CryptContext
@@ -18,6 +19,7 @@ from typing import Optional, Union, List, Dict
 ALGORITHM = "HS256"
 
 bearer_security = HTTPBearer(auto_error=False)
+logger = logging.getLogger(__name__)
 
 
 def _provider_type() -> str:
@@ -48,11 +50,26 @@ def get_verify_api_key(api_key: str):
         if not result.authenticated:
             record_auth_failure(_provider_type(), "invalid_token")
             raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
+                status_code=status.HTTP_401_UNAUTHORIZED if _provider_type() == "file" else status.HTTP_403_FORBIDDEN,
                 detail="Invalid API key",
             )
+        return result
 
     return verify_api_key
+
+
+def require_tool_scope(api_dependency, read_only: bool):
+    async def verify_tool_scope(result: AuthResult = Depends(api_dependency)):
+        scopes = result.scopes
+        if scopes is None:
+            return
+        allowed = {"mcpo.admin", "mcpo.write"}
+        if read_only:
+            allowed.add("mcpo.read")
+        if scopes.isdisjoint(allowed):
+            raise HTTPException(status_code=403, detail="Insufficient API key scope")
+
+    return verify_tool_scope
 
 
 class APIKeyMiddleware(BaseHTTPMiddleware):
@@ -97,7 +114,8 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
                 if not result.authenticated:
                     record_auth_failure(_provider_type(), "invalid_token")
                     return JSONResponse(
-                        status_code=403, content={"detail": "Invalid API key"}
+                        status_code=401 if _provider_type() == "file" else 403,
+                        content={"detail": "Invalid API key"},
                     )
             # Handle Basic auth
             elif authorization.startswith("Basic "):
@@ -118,9 +136,10 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
                     if not result.authenticated:
                         record_auth_failure(_provider_type(), "invalid_token")
                         return JSONResponse(
-                            status_code=403, content={"detail": "Invalid credentials"}
+                            status_code=401 if _provider_type() == "file" else 403,
+                            content={"detail": "Invalid credentials"},
                         )
-                except Exception:
+                except (ValueError, UnicodeDecodeError, base64.binascii.Error):
                     record_auth_failure(_provider_type(), "missing_token")
                     return JSONResponse(
                         status_code=401,
@@ -136,8 +155,9 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
                 )
 
             return await call_next(request)
-        except Exception as e:
-            return JSONResponse(status_code=500, content={"detail": str(e)})
+        except Exception:
+            logger.exception("API key authentication failed")
+            raise
 
     @staticmethod
     def _client_info(request: Request) -> ClientInfo:

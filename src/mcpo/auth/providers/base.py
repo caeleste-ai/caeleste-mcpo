@@ -17,6 +17,7 @@ class AuthResult:
     authenticated: bool
     principal: Optional[str] = None
     ttl_seconds: Optional[int] = None
+    scopes: Optional[frozenset[str]] = None
 
 
 class AuthProvider(ABC):
